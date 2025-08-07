@@ -7,7 +7,7 @@
 #$Script:AdaptableTmpVer = '202309011535'
 
 # Name and version of this adaptable application
-$Script:AdaptableAppVer = '202506021205'
+$Script:AdaptableAppVer = '202508070443'
 $Script:AdaptableAppDrv = 'Azure AppGateway'
 
 # This driver requires the Az.Network module version 6.1.1 or equivalent
@@ -68,6 +68,7 @@ function Install-PrivateKey
     return @{ Result = 'NotUsed' }
 }
 
+#region Install-Certificate
 # Stage 802: MANDATORY FUNCTION (unless Install-PrivateKey has been implemented)
 # Provision the certificate. Can also provision the chain and private key.
 # This function supports the "ResumeLater" result code
@@ -231,6 +232,7 @@ function Install-Certificate
     Write-VenDebugLog "Certificate Installed - Returning control to Venafi"
     return $ResultData
 }
+#endregion
 
 # Stage 803: OPTIONAL FUNCTION
 # Associate the provisioned certificate and private key to the application
@@ -245,6 +247,7 @@ function Update-Binding
     return @{ Result = 'NotUsed' }
 }
 
+#region Activate-Certificate
 # Stage 804: OPTIONAL FUNCTION
 # Activate/Commit the updated certificate and private key for the application
 # This function supports the "ResumeLater" result code
@@ -336,7 +339,14 @@ function Activate-Certificate
         $ListenerUpdate.CustomErrorConfiguration = $Listener.CustomErrorConfigurations
     }
 
+    # Check to see if certificate is already activated
     $OldCertificate = ($Listener.SslCertificate.Id | ConvertTo-ResourceHash).sslCertificates
+    if ($OldCertificate -eq $General.AssetName) {
+        # Certificate is already active on the Azure listener
+        Write-VenDebugLog "Certificate $($OldCertificate) Already Activated (Provisioning State is '$($ExistingCertificate.ProvisioningState)') - Returning control to Venafi"
+        # It would be more accurate to return an 'AlreadyInstalled' but that doesn't appear to be an option...
+        return @{ Result = 'Success' }
+    }
 
     try {
         # Run the Azure update as a lightweight thread that can be forcibly timed out
@@ -437,7 +447,9 @@ function Activate-Certificate
     Write-VenDebugLog "Certificate Activated - Returning control to Venafi"
     return @{ Result = 'Success' }
 }
+#endregion
 
+#region Extract-Certificate
 # VALIDATION: MANDATORY FUNCTION
 # Extract public certificate information used for validation and possibly update the database
 # Option 1: Extract and return the public certificate (and optionally the certificate chain)
@@ -490,6 +502,7 @@ function Extract-Certificate
         Thumbprint = $Certificate.X509.Thumbprint
     }
 }
+#endregion
 
 # VALIDATION: OPTIONAL FUNCTION - NOT USED BY THIS DRIVER
 # Extract the certificate's private key
@@ -508,6 +521,7 @@ function Extract-PrivateKey
     return @{ Result = 'NotUsed' }
 }
 
+#region Remove-Certificate
 # Stage 805: OPTIONAL FUNCTION
 # Clean up past versions of the certificate if TPP has provisioned the certificate at least 3 times
 function Remove-Certificate
@@ -589,7 +603,9 @@ function Remove-Certificate
     Write-VenDebugLog "Removed Certificate '$($Specific.AssetNameOld)' - Returning control to Venafi"
     return @{ Result = 'Success' }
 }
+#endregion
 
+#region Discover-Certificates
 # DISCOVERY: OPTIONAL FUNCTION
 # Required only for onboard discovery support
 function Discover-Certificates
@@ -647,62 +663,11 @@ function Discover-Certificates
     Write-VenDebugLog "Scanned $($AppGateway.HttpListeners.Count) listeners (Runtime $($runtime)) - Returning control to Venafi"
     return @{ Result = "Success"; Applications = $ApplicationList }
 }
+#endregion
 
 # Private functions for this application driver
 
-function Get-AppGateway
-{
-    Param(
-        [Parameter(Position=0, Mandatory)]
-        [System.Collections.Hashtable] $General,
-
-        [Parameter(Position=1, Mandatory)] #[IAzureContextContainer]
-        $DefaultProfile
-    )
-
-    Write-VenDebugLog "Called by $((Get-PSCallStack)[1].Command)"
-
-    $AzureHash = $General.HostAddress | ConvertTo-ResourceHash
-
-    $AppGatewaySearch = @{
-        Name              = ($AzureHash.applicationGateways)
-        ResourceGroupName = ($AzureHash.resourceGroups)
-        DefaultProfile    = $DefaultProfile
-    }
-
-    # How many times do we retry the application gateway search..?
-    $maxRetries = 3
-
-    # retrieve application gateway
-    try {
-        $i=0
-        do {
-            $i++
-            $AzError = $null
-            $AppGateway = Get-AzApplicationGateway @AppGatewaySearch -ErrorVariable AzError
-            if (-not $AppGateway) {
-                if ($AzError) {
-                    Write-VenDebugLog "Get-AzApplicationGateway failed:`n$($AzError|Out-String)"
-                    Write-VenDebugLog "Azure Profile Context information:`n$($DefaultProfile.Context|Format-List|Out-String)"
-                    Write-VenDebugLog "Available Contexts:`n$(Get-AzContext -DefaultProfile $DefaultProfile -ListAvailable|Out-String)"
-                }
-                if ($i -ge $maxRetries) {
-                    "Could not retrieve Application Gateway (NULL after $($maxRetries) attempts)" | Write-VenDebugLog -ThrowException
-                } else {
-                    $wait = Get-Random -Minimum ($i*2) -Maximum ($i*3)
-                    Write-VenDebugLog "...miss on $($AzureHash.applicationGateways) Sub: $($AzureHash.subscriptions) (#$($i)) - sleeping for $($wait) seconds"
-                    Start-Sleep -Seconds $wait
-                }
-            }
-        } while (-not $AppGateway)
-        Write-VenDebugLog "Found Application Gateway: $($AppGateway.Name)"
-    } catch {
-        "Get-AzApplicationGateway has failed - $($_)" | Write-VenDebugLog -ThrowException
-    }
-
-    $AppGateway
-}
-
+#region Certificate Functions
 function Get-CertificateDetails
 {
     Param(
@@ -806,7 +771,9 @@ function Export-CertificateToDisk
 
     $TempPfxFile
 }
+#endregion
 
+#region Azure Functions
 # Connect to the Azure API using specific named contexts
 # Return IAzureContextContainer object if successful
 function Connect-AzureApi
@@ -916,8 +883,61 @@ function Connect-AzureApi
     $AzContext
 }
 
-# Utility functions - somewhat generic
+function Get-AppGateway
+{
+    Param(
+        [Parameter(Position=0, Mandatory)]
+        [System.Collections.Hashtable] $General,
 
+        [Parameter(Position=1, Mandatory)] #[IAzureContextContainer]
+        $DefaultProfile
+    )
+
+    Write-VenDebugLog "Called by $((Get-PSCallStack)[1].Command)"
+
+    $AzureHash = $General.HostAddress | ConvertTo-ResourceHash
+
+    $AppGatewaySearch = @{
+        Name              = ($AzureHash.applicationGateways)
+        ResourceGroupName = ($AzureHash.resourceGroups)
+        DefaultProfile    = $DefaultProfile
+    }
+
+    # How many times do we retry the application gateway search..?
+    $maxRetries = 3
+
+    # retrieve application gateway
+    try {
+        $i=0
+        do {
+            $i++
+            $AzError = $null
+            $AppGateway = Get-AzApplicationGateway @AppGatewaySearch -ErrorVariable AzError
+            if (-not $AppGateway) {
+                if ($AzError) {
+                    Write-VenDebugLog "Get-AzApplicationGateway failed:`n$($AzError|Out-String)"
+                    Write-VenDebugLog "Azure Profile Context information:`n$($DefaultProfile.Context|Format-List|Out-String)"
+                    Write-VenDebugLog "Available Contexts:`n$(Get-AzContext -DefaultProfile $DefaultProfile -ListAvailable|Out-String)"
+                }
+                if ($i -ge $maxRetries) {
+                    "Could not retrieve Application Gateway (NULL after $($maxRetries) attempts)" | Write-VenDebugLog -ThrowException
+                } else {
+                    $wait = Get-Random -Minimum ($i*2) -Maximum ($i*3)
+                    Write-VenDebugLog "...miss on $($AzureHash.applicationGateways) Sub: $($AzureHash.subscriptions) (#$($i)) - sleeping for $($wait) seconds"
+                    Start-Sleep -Seconds $wait
+                }
+            }
+        } while (-not $AppGateway)
+        Write-VenDebugLog "Found Application Gateway: $($AppGateway.Name)"
+    } catch {
+        "Get-AzApplicationGateway has failed - $($_)" | Write-VenDebugLog -ThrowException
+    }
+
+    $AppGateway
+}
+#endregion
+
+# Utility functions - somewhat generic
 function ConvertTo-ResourceHash
 {
     Param(
@@ -939,6 +959,7 @@ function ConvertTo-ResourceHash
     }
 }
 
+#region Debug Logging
 # Logging functions - Initialize-VenDebugLog and Write-VenDebugLog
 
 # Take a message, prepend a timestamp, output it to a debug log ... if DEBUG_FILE is set
@@ -1010,5 +1031,6 @@ function Initialize-VenDebugLog
 
     Write-VenDebugLog "Called by $((Get-PSCallStack)[1].Command)"
 }
+#endregion
 
 # END OF SCRIPT
