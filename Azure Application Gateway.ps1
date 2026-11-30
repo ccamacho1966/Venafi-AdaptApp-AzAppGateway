@@ -7,7 +7,7 @@
 #$Script:AdaptableTmpVer = '202309011535'
 
 # Name and version of this adaptable application
-$Script:AdaptableAppVer = '202508070443'
+$Script:AdaptableAppVer = '202611301245'
 $Script:AdaptableAppDrv = 'Azure AppGateway'
 
 # This driver requires the Az.Network module version 6.1.1 or equivalent
@@ -26,7 +26,7 @@ You cannot add to, change, or remove the field names. Enable or disable as neede
 -----BEGIN FIELD DEFINITIONS-----
 Text1|Azure Tenant ID|111
 Text2|Text Field 2|000
-Text3|Text Field 3|000
+Text3|Delete After (Days)|110
 Text4|Azure Listener Name|101
 Text5|Azure Resource ID|110
 Option1|Debug This Driver|110
@@ -127,6 +127,16 @@ function Install-Certificate
         Write-VenDebugLog "Error while checking for certificate already being installed: $($_)"
         Write-VenDebugLog "Invoking 'ResumeLater' to pause and retry later."
         return @{ Result = 'ResumeLater' }
+    }
+
+    # Sanity check - How many certificates are currently loaded on the application gateway..?
+    $CertificateCount = $AppGateway.SslCertificates.Count
+    if ($CertificateCount -ge 100) {
+        Write-VenDebugLog "WARNING: Application Gateway $($AppGateway.Name) has $($CertificateCount) certificates loaded, which is at or above the limit of 100."
+        Write-VenDebugLog "Invoking 'ResumeLater' to pause and retry later."
+        return @{ Result = 'ResumeLater' }
+    } else {
+        Write-VenDebugLog "Application Gateway $($AppGateway.Name) has $($CertificateCount) certificates loaded."
     }
 
     # Upload the certificate to the application gateway
@@ -626,6 +636,86 @@ function Discover-Certificates
     # Retrieve configuration of the application gateway
     $AppGateway = Get-AppGateway $General $AzureProfile
 
+    # Sanity check - How many certificates are currently loaded on the application gateway..?
+    $CertificateCount = $AppGateway.SslCertificates.Count
+    if ($CertificateCount -ge 50) {
+        Write-VenDebugLog "WARNING: Application Gateway $($AppGateway.Name) has $($CertificateCount) certificates loaded."
+        Write-VenDebugLog "WARNING: Application Gateway is approaching the certificate limit of 100."
+        if ($General.VarText3 -gt 0) {
+            Write-VenDebugLog "Deleting any certificates that have been expired for at least $($General.VarText3) days."
+
+            # Create a deep copy of the SSL certificates to work with
+            $SslDump = $AppGateway.SslCertificates | ConvertTo-Json -Depth 99 | ConvertFrom-Json
+            foreach ($item in $SslDump) {
+                # Add the NotAfter property to each SSL certificate object to track its expiration date
+                $NotAfterValue = @{
+                    Name       = 'NotAfter'
+                    Value      = (($item.PublicCertData | New-CertificateObject).X509.NotAfter)
+                    MemberType = 'NoteProperty'
+                }
+                $item | Add-Member @NotAfterValue
+            }
+            foreach ($item in $SslDump) {
+                # Add the ReferenceCount property to each SSL certificate object to track how many listeners reference it
+                $ReferenceCountValue = @{
+                    Name       = 'ReferenceCount'
+                    Value      = (($AppGateway.HttpListeners.SslCertificate | Where-Object -Property Id -EQ -Value $item.Id).Count)
+                    MemberType = 'NoteProperty'
+                }
+                $item | Add-Member @ReferenceCountValue
+            }
+
+            $Expired   = $ToDelete = @()
+            $OldestValidNotAfter = $started.AddYears(-20)
+            $InvalidCertificates = @($SslDump | Where-Object -FilterScript { $_.NotAfter -le $OldestValidNotAfter })
+            if ($InvalidCertificates.Count -gt 0) {
+                Write-VenDebugLog "WARNING: Certificate data is not valid. Skipping all certificate deletions because $($InvalidCertificates.Count) certificates have NotAfter dates at least 20 years old."
+                foreach ($badCert in $InvalidCertificates) {
+                    Write-VenDebugLog "WARNING: Certificate '$($badCert.Name)' has an unexpectedly old NotAfter date: $($badCert.NotAfter)"
+                }
+            } else {
+                $Expired += $SslDump | Where-Object -FilterScript { $_.NotAfter -lt $started.AddDays(-1*($General.VarText3)) } | Sort-Object -Property NotAfter
+            }
+            if ($Expired.Count -gt 0) {
+                Write-VenDebugLog "Found $($Expired.Count) certificates that have been expired for $($General.VarText3) or more days."
+            }
+            $ToDelete += $Expired | Where-Object -FilterScript { $_.ReferenceCount -eq 0 }
+            if ($ToDelete.Count -gt 0) {
+                Write-VenDebugLog "Found $($ToDelete.Count) expired certificates without references that can be deleted."
+                foreach ($oldCert in $ToDelete) {
+                    # Loop through list of expired certificates and remove them from local copy of the Application Gateway configuration
+                    $RemoveCertificate = @{
+                        ApplicationGateway = $AppGateway
+                        DefaultProfile     = $AzureProfile
+                        Name               = $oldCert.Name
+                    }
+                    $UpdatedGateway = Remove-AzApplicationGatewaySslCertificate @RemoveCertificate
+                    if ($UpdatedGateway) {
+                        Write-VenDebugLog "Deleted expired certificate: $($oldCert.Name)"
+                        $AppGateway = $UpdatedGateway
+                    } else {
+                        Write-VenDebugLog "Failed to delete expired certificate: $($oldCert.Name)"
+                    }
+                }
+                Write-VenDebugLog "Finished processing expired certificates for deletion."
+                # Update the Application Gateway configuration after removing expired certificates
+                $UpdatedGateway = Set-AzApplicationGateway -ApplicationGateway $AppGateway -DefaultProfile $AzureProfile
+                if ($UpdatedGateway) {
+                    Write-VenDebugLog "Application Gateway updated successfully after deleting expired certificates."
+                    $AppGateway = $UpdatedGateway
+                } else {
+                    Write-VenDebugLog "Failed to update Application Gateway after deleting expired certificates."
+                }
+            } elseif ($InvalidCertificates.Count -eq 0) {
+                Write-VenDebugLog "No expired certificates without references found."
+            }
+        } else {
+            Write-VenDebugLog 'Delete After (Days) is not configured ... Doing nothing!'
+        }
+    } else {
+        Write-VenDebugLog "Application Gateway $($AppGateway.Name) has $($CertificateCount) certificates loaded."
+    }
+
     $ApplicationList = @()
     foreach ($listener in $AppGateway.HttpListeners) {
         if ($listener.Protocol -eq 'Https') {
@@ -694,7 +784,9 @@ function New-CertificateObject
 {
     Param(
         [Parameter(Position=0, Mandatory, ValueFromPipeline)]
-        [string] $ByteString
+        [string] $ByteString,
+
+        [switch] $Quiet
     )
 
     Write-VenDebugLog "Called by $((Get-PSCallStack)[1].Command)"
@@ -712,15 +804,21 @@ function New-CertificateObject
         $Current = $Last = $CertBundle.Certificates[0]
         $FormattedPem = "-----BEGIN CERTIFICATE-----`n$([Convert]::ToBase64String($Current.RawData,'InsertLineBreaks'))`n-----END CERTIFICATE-----`n"
 #        $FormattedPem = "subject=$($Current.Subject)`n$($FormattedPem)"
-        Write-VenDebugLog "Subject: $($Current.Subject)"
+        if (-not $Quiet) {
+            Write-VenDebugLog "Subject: $($Current.Subject)"
+        }
     } else {
-        Write-VenDebugLog "Bundle contains $($CertBundle.Certificates.Count) certificates"
+        if (-not $Quiet) {
+            Write-VenDebugLog "Bundle contains $($CertBundle.Certificates.Count) certificates"
+        }
         $Root = $CertBundle.Certificates | Where-Object -FilterScript { $_.GetNameInfo(0,$false) -eq $_.GetNameInfo(0,$true) }
         $Last = $Current = $Root
         $missed = $CertBundle.Certificates.Count
         $FormattedPem = "-----BEGIN CERTIFICATE-----`n$([Convert]::ToBase64String($Current.RawData,'InsertLineBreaks'))`n-----END CERTIFICATE-----`n"
 #        $FormattedPem = "subject=$($Current.Subject)`n$($FormattedPem)"
-        Write-VenDebugLog "Root/Anchor: $($Current.Subject)"
+        if (-not $Quiet) {
+            Write-VenDebugLog "Root/Anchor: $($Current.Subject)"
+        }
         do {
             $missed--
             $Current = $CertBundle.Certificates | Where-Object -FilterScript { $_.GetNameInfo(0,$true) -eq $Current.GetNameInfo(0,$false) -and $_.GetNameInfo(0,$true) -ne $_.GetNameInfo(0,$false) }
@@ -728,7 +826,9 @@ function New-CertificateObject
                 $Last = $Current
                 $FormattedPem = "-----BEGIN CERTIFICATE-----`n$([Convert]::ToBase64String($Current.RawData,'InsertLineBreaks'))`n-----END CERTIFICATE-----`n$($FormattedPem)"
 #                $FormattedPem = "subject=$($Current.Subject)`n$($FormattedPem)"
-                Write-VenDebugLog "Next in chain: $($Current.Subject)"
+                if (-not $Quiet) {
+                    Write-VenDebugLog "Next in chain: $($Current.Subject)"
+                }
             }
         } while ($Current)
     
@@ -737,8 +837,7 @@ function New-CertificateObject
         }
     }
     
-    if (($CertBundle.Certificates.Count - $missed) -gt 1) { $chain = 'chain ' }
-    Write-VenDebugLog "Returning certificate $($chain)for $($Last.GetNameInfo(0,$false))"
+    Write-VenDebugLog "Returning certificate for $($Last.GetNameInfo(0,$false))"
 
     $CertResults = @{
         X509 = $Last
